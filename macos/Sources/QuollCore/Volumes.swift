@@ -153,6 +153,13 @@ public enum MultiSearch {
             // Same key as the engine: folded path bytes.
             let pa = Fold.fold(a.path), pb = Fold.fold(b.path)
             decided = pa == pb ? nil : (asc ? pa.lexicographicallyPrecedes(pb) : pb.lexicographicallyPrecedes(pa))
+        case .folder:
+            // '/' as 0 makes a byte compare match the engine's component-by-component order.
+            func key(_ e: FileEntry) -> [UInt8] {
+                Fold.fold((e.path as NSString).deletingLastPathComponent).map { $0 == UInt8(ascii: "/") ? 0 : $0 }
+            }
+            let pa = key(a), pb = key(b)
+            decided = pa == pb ? nil : (asc ? pa.lexicographicallyPrecedes(pb) : pb.lexicographicallyPrecedes(pa))
         case .name: decided = nil
         case .opened: decided = ordered(a.openCount ?? 0, b.openCount ?? 0) ?? ordered(a.modified, b.modified)
         }

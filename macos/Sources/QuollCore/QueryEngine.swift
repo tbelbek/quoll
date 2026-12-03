@@ -241,6 +241,8 @@ private final class Plan {
                         case .opened:
                             let a = openCount(id), b = openCount(worst)
                             c = a != b ? Self.cmp(a, b) : Self.cmp(store.mtime(id), store.mtime(worst))
+                        case .folder: c = compareFolders(id, worst)
+                        case .fileExtension: c = 0   // ties go to the comparator below
                         default: c = IndexStore.compare(store.folded(id), store.folded(worst))
                         }
                         if ascending ? c > 0 : c < 0 { continue }
@@ -376,6 +378,31 @@ private final class Plan {
         let count = openCount(id)
         if count > 0 { entry.openCount = count }
         return entry
+    }
+
+    /// Compares the parent folders of `a` and `b` by walking up the tree; no path
+    /// strings are built, so it is cheap enough for the top-K heap.
+    func compareFolders(_ a: Int, _ b: Int) -> Int {
+        var x = store.parent(a), y = store.parent(b)
+        if x == y { return 0 }
+        if x < 0 || y < 0 { return Self.cmp(x, y) }
+        func height(_ node: Int) -> Int {
+            var h = 0, n = node
+            while n >= 0 { h += 1; n = store.parent(n) }
+            return h
+        }
+        var hx = height(x), hy = height(y)
+        // An ancestor folder sorts before everything inside it.
+        while hx > hy { x = store.parent(x); hx -= 1; if x == y { return 1 } }
+        while hy > hx { y = store.parent(y); hy -= 1; if x == y { return -1 } }
+        while store.parent(x) != store.parent(y) { x = store.parent(x); y = store.parent(y) }
+        if store.parent(x) < 0 {   // different roots
+            let fx = x < rootFolded.count ? rootFolded[x] : Array(store.raw(x))
+            let fy = y < rootFolded.count ? rootFolded[y] : Array(store.raw(y))
+            return fx.withUnsafeBufferPointer { p in fy.withUnsafeBufferPointer { IndexStore.compare(p, $0) } }
+        }
+        let c = IndexStore.compare(store.folded(x), store.folded(y))
+        return c != 0 ? c : Self.cmp(x, y)
     }
 
     func accessTime(_ id: Int) -> Date {
@@ -876,7 +903,23 @@ private struct Order {
                 return numeric(store.mtime(a), store.mtime(b), a, b)
             }
             collectsAll = false
-        case .level, .path, .fileExtension, .accessed:
+        case .folder:
+            before = { a, b in
+                let c = plan.compareFolders(a, b)
+                return c != 0 ? directed(c) : byName(a, b) < 0
+            }
+            collectsAll = false
+        case .fileExtension:
+            // Cheap per pair (no allocation), so it runs in the heap like name.
+            before = { a, b in
+                let fa = store.folded(a), fb = store.folded(b)
+                let ea = Term.extensionRange(fa).map { UnsafeBufferPointer(rebasing: fa[$0]) } ?? UnsafeBufferPointer(start: nil, count: 0)
+                let eb = Term.extensionRange(fb).map { UnsafeBufferPointer(rebasing: fb[$0]) } ?? UnsafeBufferPointer(start: nil, count: 0)
+                let c = IndexStore.compare(ea, eb)
+                return c != 0 ? directed(c) : byName(a, b) < 0
+            }
+            collectsAll = false
+        case .level, .path, .accessed:
             before = { _, _ in false }
             collectsAll = true
         }
@@ -890,16 +933,6 @@ private struct Order {
                     let c = a.0.withUnsafeBufferPointer { x in b.0.withUnsafeBufferPointer { IndexStore.compare(x, $0) } }
                     return c != 0 ? (direction ? c < 0 : c > 0) : a.1 < b.1
                 }.map(\.1)
-            }
-        case .fileExtension:
-            finalize = { ids in
-                ids.sorted { a, b in
-                    let fa = store.folded(a), fb = store.folded(b)
-                    let ea = Term.extensionRange(fa).map { UnsafeBufferPointer(rebasing: fa[$0]) } ?? UnsafeBufferPointer(start: nil, count: 0)
-                    let eb = Term.extensionRange(fb).map { UnsafeBufferPointer(rebasing: fb[$0]) } ?? UnsafeBufferPointer(start: nil, count: 0)
-                    let c = IndexStore.compare(ea, eb)
-                    return c != 0 ? (direction ? c < 0 : c > 0) : byName(a, b) < 0
-                }
             }
         case .level:
             finalize = { ids in

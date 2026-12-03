@@ -81,6 +81,8 @@ public struct FileEntry: Codable, Hashable, Sendable, Identifiable {
 public enum SortKey: String, Codable, CaseIterable, Sendable {
     case name
     case path
+    /// Parent folder (component by component), then name: the window's Folder column.
+    case folder
     case size
     case modified
     case created

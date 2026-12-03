@@ -124,7 +124,7 @@ func benchQueries(_ store: IndexStore) {
                    "path:Repos/quoll", "fullpath:src/main", "under:Repos ending:swift",
                    "ending:pdf;doc;docx;txt;md;rtf;pages;xls;xlsx;csv;ppt;pptx;key;numbers",
                    "under:~ !under:~/Library !path:/. ending:md", "kind:file under:~ !under:~/Library !path:/."]
-    for sort in [SortKey.name, SortKey.modified] {
+    for sort in [SortKey.name, SortKey.modified, SortKey.folder, SortKey.fileExtension] {
         for query in queries {
             var samples: [Double] = []
             var total = 0

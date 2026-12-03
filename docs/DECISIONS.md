@@ -246,3 +246,13 @@ the table, since all folders with that name must be found anyway.
 service, so the app and `quoll find --sort opened` agree. The engine resolves the
 paths to ids once per query into a sorted raw buffer; the comparator binary-
 searches it (no dictionary access in the hot path, D7).
+
+## D21 — Folder and Kind columns sort inside the top-K heap
+
+Both columns were unsortable because `path` and `extension` sorts collect every
+match before sorting (1.1M on an empty query). `folder` compares two entries by
+walking their parent chains to the first differing folder, so no path string is
+built; the extension compare is two slices of the folded name. Both now run in the
+heap like `name`. Home index, limit 100, p50: empty query 28 ms (folder) / 13 ms
+(kind) against 5 ms for name; heavier queries land within the name/modified range.
+`path` keeps its full-string order for `export`.

@@ -34,7 +34,7 @@ Everything stays on your Mac.
 **Window**
 - One global hotkey shows and hides it from anywhere; Esc hides.
 - Columns: Name, Folder, Size, Modified, Opened, plus Created and Kind (header
-  right-click). Sort by any of Name, Size, Modified, Created, Opened.
+  right-click). Sort by any column: Name, Folder, Size, Modified, Created, Opened, Kind.
 - Folders show their total size, computed from the index.
 - Type filters (All, Folders, Documents, Pictures, Audio, Video, Archives, Code,
   My Files) and your scopes, ⌘1–⌘9.

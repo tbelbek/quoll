@@ -481,7 +481,7 @@ private func usage() {
     quoll — macOS filename search
 
     USAGE
-      quoll find <query> [--limit N] [--offset N] [--sort name|path|size|modified|created|extension|level|opened]
+      quoll find <query> [--limit N] [--offset N] [--sort name|path|folder|size|modified|created|extension|level|opened]
                           [--descending] [--json | --paths] [--pattern] [--exact-case]
       quoll scan [paths...] [--exclude PATTERN]
       quoll rebuild

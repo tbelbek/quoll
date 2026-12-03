@@ -159,6 +159,22 @@ do {
     expect(false, "search fixture: \(error)")
 }
 
+// Folder and Kind column sorts
+do {
+    let root = try makeTree(["z.md": 1, "ab/y.txt": 1, "b/c.txt": 1, "b/a.md": 1, "b/d/e.txt": 1])
+    defer { try? FileManager.default.removeItem(atPath: root) }
+    let store = try scanStore(root)
+    expect(names("ending:txt;md", store, sort: .folder) == ["z.md", "y.txt", "a.md", "c.txt", "e.txt"], "sort by folder")
+    expect(names("ending:txt;md", store, sort: .folder, ascending: false) == ["e.txt", "a.md", "c.txt", "y.txt", "z.md"],
+           "sort by folder, descending")
+    expect(names("ending:txt;md", store, sort: .folder, limit: 2) == ["z.md", "y.txt"], "sort by folder, top-K")
+    expect(names("", store, sort: .folder, ascending: false, limit: 1) == ["e.txt"], "sort by folder, empty query")
+    expect(names("ending:txt;md", store, sort: .fileExtension) == ["a.md", "z.md", "c.txt", "e.txt", "y.txt"], "sort by kind")
+    expect(names("ending:txt;md", store, sort: .fileExtension, limit: 2) == ["a.md", "z.md"], "sort by kind, top-K")
+} catch {
+    expect(false, "column sort fixture: \(error)")
+}
+
 // Folding: Turkish dotted/dotless i and diacritics, both directions
 do {
     let root = try makeTree(["ırmak.txt": 1, "İSTANBUL.pdf": 1, "Café.md": 1, "plain.txt": 1])

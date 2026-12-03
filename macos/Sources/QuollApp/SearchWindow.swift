@@ -208,15 +208,14 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
             table.addTableColumn(c)
         }
         column("name", "Name", width: 300, sortKey: "name")
-        column("folder", "Folder", width: 360, sortKey: nil)
+        column("folder", "Folder", width: 360, sortKey: "folder")
         column("size", "Size", width: 80, sortKey: "size", alignRight: true)
         column("modified", "Modified", width: 130, sortKey: "modified")
         column("created", "Created", width: 130, sortKey: "created")
         column("opened", "Opened", width: 64, sortKey: "opened", alignRight: true)
         table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("opened"))?.sortDescriptorPrototype =
             NSSortDescriptor(key: "opened", ascending: false)
-        // Not sortable: an extension sort collects every match (2.3M on an empty query).
-        column("kind", "Kind", width: 70, sortKey: nil)
+        column("kind", "Kind", width: 70, sortKey: "kind")
         for id in ["created", "kind"] {
             table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(id))?.isHidden = true
         }
@@ -380,6 +379,8 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
         case "size": sort = .size
         case "created": sort = .created
         case "opened": sort = .opened
+        case "folder": sort = .folder
+        case "kind": sort = .fileExtension
         default: sort = .modified
         }
         highlights = Self.highlightPieces(field.stringValue)
