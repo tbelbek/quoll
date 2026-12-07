@@ -106,6 +106,7 @@ Enable the server with `quoll serve --http --port 8484` or in `settings.json`:
 GET /search?q=<query>&limit=<n>&offset=<n>&sort=<key>&asc=<0|1>&json=1
 GET /status
 GET /export?q=<query>&format=json|csv|tsv
+GET /file?path=<absolute path>          (tailnet sharing only, see below)
 GET /<static path>
 ```
 
@@ -114,6 +115,41 @@ GET /<static path>
 
 When `username` is non-empty, every request must carry HTTP Basic
 authentication. An empty username disables the check.
+
+## Tailnet sharing
+
+```json
+{ "tailnet": { "share": true, "search": true, "token": "<32 hex>" } }
+```
+
+`share` starts the HTTP server even when `http.enabled` is false; it then
+accepts connections only from loopback and Tailscale addresses (`100.64.0.0/10`,
+`fd7a:115c:a1e0::/48`, IPv4-mapped forms included) and closes any other
+connection before reading it. A tailnet address only proves "a device on this
+account", so every request must carry `Authorization: Bearer <token>`, loopback
+included (a web page could otherwise reach it through DNS rebinding); sharing
+stays off while the token is shorter than 16 characters. A request without the
+token gets 401 with `WWW-Authenticate: Bearer realm="Quoll"`. Every Mac uses the same token
+(Settings makes one on first save).
+
+`/file` needs the token on every request, whatever `http.enabled` says. It
+streams the file in 256 KiB pieces and only serves a path that is in the index,
+is a regular file (opened with `O_NOFOLLOW`, so a symlink is refused), and has no
+path component starting with `.` and is not under `~/Library` (checked by
+component on the requested path and again on the opened file's real path). Refusals: 401 (no
+or wrong token), 403 (private path), 404 (not indexed, not a regular file).
+
+`search` asks `tailscale status --json` for online macOS peers and probes
+`/status` on the same port as the local server **without** the token, at most
+once a minute while the search window is shown; a peer that answers with the
+challenge above is listed. Only Macs picked as search targets receive the token.
+The window's device menu offers This Mac, All Macs, and each Mac found. All Macs
+queries every source in parallel for its top `offset + limit` rows and merges
+them in the same order as external-drive indexes (`MultiSearch.merge`); rows
+from another Mac carry its name in `device` and show it in the Folder column. A
+Mac that does not answer adds a warning. Opening a row from another Mac
+downloads it to `~/Downloads` first (`name 2.ext` when the name is taken);
+folders on other Macs are not downloaded.
 
 ## Limits
 

@@ -14,6 +14,8 @@ public struct FileEntry: Codable, Hashable, Sendable, Identifiable {
     public var mount: String
     /// Times opened from Quoll (absent when never).
     public var openCount: Int?
+    /// Tailnet Mac the entry lives on; nil for this Mac.
+    public var device: String?
 
     public var id: String { path }
 

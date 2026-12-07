@@ -62,6 +62,11 @@ Everything stays on your Mac.
 - Finder › Services › *Search in Quoll* (search inside a folder).
 - `quoll://search?q=…` URLs and `quoll show "query"`.
 - Local Unix socket with a line-oriented JSON protocol; optional HTTP endpoint.
+- Other Macs on your Tailscale network (optional): search one of them, or all
+  Macs at once in one merged list, from the window's device menu; files on
+  another Mac are downloaded into ~/Downloads when opened. Shared Macs answer
+  only Tailscale addresses that present a shared token and never serve
+  dot-folders or ~/Library.
 - Open at login.
 
 ## Install
@@ -170,7 +175,7 @@ Everything lives in `~/Library/Application Support/Quoll`:
 
 ```
 settings.json      roots, excludes, includes, scopes, hotkey, openAtLogin,
-                   indexExternalVolumes, useDefaultExcludes, http
+                   indexExternalVolumes, useDefaultExcludes, http, tailnet
 index -> index-n/  current index (memory-mapped column files)
 volumes/<uuid>/    indexes of external drives
 opened.json        open counts (top 500)
@@ -178,7 +183,8 @@ quoll.sock         control socket (mode 0600)
 ```
 
 Quoll reads file names and metadata only, never file contents, and makes no
-network connections (the optional HTTP endpoint is off by default). Deleting the
+network connections (the optional HTTP endpoint and Tailscale sharing are off
+by default). Deleting the
 folder resets Quoll; the next start rescans.
 
 ## Build from source

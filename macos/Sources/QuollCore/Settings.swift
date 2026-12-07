@@ -1,6 +1,6 @@
 import Foundation
 
-public struct WebSettings: Codable, Sendable {
+public struct WebSettings: Codable, Equatable, Sendable {
     public var enabled: Bool
     public var port: Int
     public var username: String
@@ -30,6 +30,8 @@ public struct Preferences: Codable, Sendable {
     public var dataDirectory: String
     public var controlPath: String
     public var http: WebSettings
+    /// Sharing with and searching other Macs on the Tailscale network.
+    public var tailnet: TailnetSettings
     public var defaultLimit: Int
     public var skipHidden: Bool
     public var skipPackages: Bool
@@ -69,6 +71,7 @@ public struct Preferences: Codable, Sendable {
         self.dataDirectory = dataDirectory
         self.controlPath = controlPath
         self.http = http
+        self.tailnet = TailnetSettings()
         self.defaultLimit = defaultLimit
         self.skipHidden = skipHidden
         self.skipPackages = skipPackages
@@ -80,7 +83,7 @@ public struct Preferences: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case roots, excludes, includes, dataDirectory, controlPath, http, defaultLimit
+        case roots, excludes, includes, dataDirectory, controlPath, http, tailnet, defaultLimit
         case skipHidden, skipPackages, followSymlinks, useDefaultExcludes, hotkey, openAtLogin, indexExternalVolumes, scopes
     }
 
@@ -94,6 +97,7 @@ public struct Preferences: Codable, Sendable {
         dataDirectory = try c.decodeIfPresent(String.self, forKey: .dataDirectory) ?? fallback.dataDirectory
         controlPath = try c.decodeIfPresent(String.self, forKey: .controlPath) ?? ""
         http = try c.decodeIfPresent(WebSettings.self, forKey: .http) ?? WebSettings()
+        tailnet = try c.decodeIfPresent(TailnetSettings.self, forKey: .tailnet) ?? TailnetSettings()
         defaultLimit = try c.decodeIfPresent(Int.self, forKey: .defaultLimit) ?? 100
         skipHidden = try c.decodeIfPresent(Bool.self, forKey: .skipHidden) ?? false
         skipPackages = try c.decodeIfPresent(Bool.self, forKey: .skipPackages) ?? false

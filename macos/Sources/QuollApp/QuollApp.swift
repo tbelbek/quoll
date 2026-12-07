@@ -43,6 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             controller.onSettings = { [weak self] in self?.openSettings() }
             controller.onStatistics = { [weak self] in self?.openStatistics() }
             controller.customScopes = Array(settings.scopes.keys)
+            controller.httpPort = settings.http.port
+            controller.tailnet = settings.tailnet
             controller.onExclude = { [weak self] rule in
                 guard let self, !self.settings.excludes.contains(rule) else { return }
                 var updated = self.settings
@@ -258,6 +260,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func apply(_ updated: Preferences) {
         settings = updated
         controller?.customScopes = Array(updated.scopes.keys)
+        controller?.httpPort = updated.http.port
+        controller?.tailnet = updated.tailnet
         if let inProcess = backend as? InProcessBackend { configureVolumes(for: inProcess) }
         if let service {
             DispatchQueue.global(qos: .utility).async { [weak self] in

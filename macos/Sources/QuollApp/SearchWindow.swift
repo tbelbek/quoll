@@ -127,16 +127,32 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
     private let queue = DispatchQueue(label: "quoll.app.search", qos: .userInitiated)
     private lazy var pager = ResultPager { [weak self] options, interactive, isCurrent, reply in
         guard let self else { return }
+        let remotes = Array(self.remotes.values), searchLocal = self.searchLocal
         self.queue.async {
             // Typing fast queues searches; only the newest one is worth running.
             guard isCurrent() else { DispatchQueue.main.async { reply(nil) }; return }
-            let result = self.backend.search(options, interactive: interactive)
+            let local = { (o: QueryOptions) in self.backend.search(o, interactive: interactive) }
+            let result = remotes.isEmpty ? local(options)
+                : Tailnet.search(options, local: searchLocal ? local : nil, remotes: remotes)
             DispatchQueue.main.async { reply(result) }
         }
     }
 
     private let field = NSSearchField()
     private let filterPopup = NSPopUpButton()
+    /// Search target: this Mac, another Mac on the tailnet, or all of them (shown when enabled).
+    private let devicePopup = NSPopUpButton()
+    private var deviceWidth: NSLayoutConstraint?
+    private var devices: [TailnetDevice] = []
+    private var lastDiscovery = Date.distantPast
+    /// Other Macs being searched, by name; their rows (`device` set) are downloaded, never touched in place.
+    private var remotes: [String: RemoteQuoll] = [:]
+    private var searchLocal = true
+    /// Popup choice: nil this Mac, `allMacs`, or a Mac's name. Remembered across launches.
+    private var target: String? = UserDefaults.standard.string(forKey: "QuollSearchTarget")
+    private static let allMacs = "*"
+    var tailnet = TailnetSettings() { didSet { if isViewLoaded { tailnetChanged() } } }
+    var httpPort = 8484
     /// Selected filter: a quick filter or a user scope, stored by title.
     private var filterTitle = UserDefaults.standard.string(forKey: "QuollFilterTitle") ?? QuickFilter.all.title
     private var filterQuery = ""
@@ -254,13 +270,25 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
 
         root.addSubview(field)
         root.addSubview(filterPopup)
+        devicePopup.controlSize = .large
+        devicePopup.autoenablesItems = false
+        devicePopup.target = self
+        devicePopup.action = #selector(deviceChanged)
+        devicePopup.translatesAutoresizingMaskIntoConstraints = false
+        devicePopup.addItem(withTitle: "This Mac")
+        root.addSubview(devicePopup)
+        let deviceWidth = devicePopup.widthAnchor.constraint(equalToConstant: 0)
+        self.deviceWidth = deviceWidth
         root.addSubview(scroll)
         root.addSubview(statusLabel)
         root.addSubview(warningLabel)
         NSLayoutConstraint.activate([
             field.topAnchor.constraint(equalTo: root.topAnchor, constant: 32),
             field.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 12),
-            field.trailingAnchor.constraint(equalTo: filterPopup.leadingAnchor, constant: -8),
+            field.trailingAnchor.constraint(equalTo: devicePopup.leadingAnchor, constant: -8),
+            devicePopup.centerYAnchor.constraint(equalTo: field.centerYAnchor),
+            devicePopup.trailingAnchor.constraint(equalTo: filterPopup.leadingAnchor, constant: -4),
+            deviceWidth,
             filterPopup.centerYAnchor.constraint(equalTo: field.centerYAnchor),
             filterPopup.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
             filterPopup.widthAnchor.constraint(equalToConstant: 120),
@@ -275,6 +303,7 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
             warningLabel.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -6)
         ])
         view = root
+        tailnetChanged()
 
         pager.onReset = { [weak self] in self?.resultsReset() }
         pager.onRows = { [weak self] rows in
@@ -298,6 +327,14 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
             let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
             item.target = self
             item.representedObject = object
+        }
+        if entries.contains(where: { $0.device != nil }) {
+            add("Download and Open", #selector(openSelection))
+            add("Download to Downloads", #selector(revealSelection))
+            menu.addItem(.separator())
+            add("Copy Path", #selector(copyPaths))
+            add("Copy Name", #selector(copyNames))
+            return
         }
         add("Open", #selector(openSelection))
         let openWith = NSMenuItem(title: "Open With", action: nil, keyEquivalent: "")
@@ -339,6 +376,7 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
     // MARK: Show / hide
 
     func willShow() {
+        discoverDevices()
         view.window?.makeFirstResponder(field)
         field.currentEditor()?.selectAll(nil)
         refreshIndexCount()
@@ -358,10 +396,12 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
     }
 
     private func refreshIndexCount() {
+        let remotes = Array(self.remotes.values), searchLocal = self.searchLocal
         queue.async { [weak self] in
-            guard let status = self?.backend.status() else { return }
+            let statuses = remotes.compactMap { $0.status() } + (searchLocal ? [self?.backend.status()].compactMap { $0 } : [])
+            guard !statuses.isEmpty else { return }
             DispatchQueue.main.async {
-                self?.indexed = status.files + status.directories
+                self?.indexed = statuses.reduce(0) { $0 + $1.files + $1.directories }
                 self?.updateStatus()
             }
         }
@@ -404,6 +444,7 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
         var text = "\(pager.total.formatted()) results · \(String(format: "%.1f", pager.tookMS)) ms"
         if pager.isCapped { text += " · showing first \(pager.cap.formatted())" }
         if filterTitle != QuickFilter.all.title { text += " · \(filterTitle)" }
+        if !remotes.isEmpty { text += " · on \(searchLocal ? "all Macs" : remotes.keys.joined())" }
         text += indexed > 0 ? " · \(indexed.formatted()) indexed" : " · indexing…"
         statusLabel.stringValue = text
         warningLabel.stringValue = pager.warnings.filter { $0 != "cancelled" }.joined(separator: "  ")
@@ -438,9 +479,14 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
             cell.textField?.stringValue = entry.openCount.map { "\($0)×" } ?? ""
         case "folder":
             let folder = (entry.path as NSString).deletingLastPathComponent
-            cell.textField?.stringValue = folder.hasPrefix(Self.home) ? "~" + folder.dropFirst(Self.home.count) : folder
+            if let device = entry.device {
+                cell.textField?.stringValue = "\(folder)  ·  \(device)"   // truncated from the head: the Mac stays visible
+            } else {
+                cell.textField?.stringValue = folder.hasPrefix(Self.home) ? "~" + folder.dropFirst(Self.home.count) : folder
+            }
         case "size":
-            cell.textField?.stringValue = entry.isDirectory ? folderSize(entry.path, row: row) : entry.formattedSize
+            cell.textField?.stringValue = entry.isDirectory ? (entry.device == nil ? folderSize(entry.path, row: row) : "")
+                : entry.formattedSize
         default:
             let formatter = Calendar.current.isDateInToday(entry.modified) ? timeFormatter : dateFormatter
             cell.textField?.stringValue = formatter.string(from: entry.modified)
@@ -698,7 +744,7 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
     // MARK: Quick Look (⌘Y)
 
     func toggleQuickLook() {
-        guard let panel = QLPreviewPanel.shared() else { return }
+        guard !selectedEntries.contains(where: { $0.device != nil }), let panel = QLPreviewPanel.shared() else { return }
         if QLPreviewPanel.sharedPreviewPanelExists() && panel.isVisible {
             panel.orderOut(nil)
         } else {
@@ -760,7 +806,7 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
     }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        pager.entry(at: row).map { NSURL(fileURLWithPath: $0.path) }
+        pager.entry(at: row).flatMap { $0.device == nil ? NSURL(fileURLWithPath: $0.path) : nil }
     }
 
     // MARK: Actions
@@ -772,6 +818,7 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
     }
 
     @objc func openSelection() {
+        if selectedEntries.contains(where: { $0.device != nil }) { return pull { urls in urls.forEach { NSWorkspace.shared.open($0) } } }
         let urls = selectedEntries.map { URL(fileURLWithPath: $0.path) }
         guard !urls.isEmpty else { return }
         urls.forEach { NSWorkspace.shared.open($0) }
@@ -781,6 +828,7 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
     }
 
     @objc func revealSelection() {
+        if selectedEntries.contains(where: { $0.device != nil }) { return pull { NSWorkspace.shared.activateFileViewerSelecting($0) } }
         let urls = selectedEntries.map { URL(fileURLWithPath: $0.path) }
         guard !urls.isEmpty else { return }
         NSWorkspace.shared.activateFileViewerSelecting(urls)
@@ -869,6 +917,120 @@ final class SearchController: NSViewController, NSTableViewDataSource, NSTableVi
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.backend.rebuild()
             DispatchQueue.main.async { self?.refreshIndexCount(); self?.runSearch() }
+        }
+    }
+
+    // MARK: Other Macs (tailnet)
+
+    private func tailnetChanged() {
+        let on = tailnet.search && tailnet.token.count >= 16
+        devicePopup.isHidden = !on
+        deviceWidth?.constant = on ? 150 : 0
+        remotes = [:]   // port or token may be stale; rebuilt after the next discovery
+        searchLocal = true
+        devices = []
+        lastDiscovery = .distantPast
+        if on, view.window?.isVisible == true { discoverDevices() }
+    }
+
+    /// Asks `tailscale status` for online Macs and probes their Quoll; at most
+    /// once a minute, only while the window is shown and the option is on.
+    private func discoverDevices() {
+        guard tailnet.search, Date().timeIntervalSince(lastDiscovery) > 60 else { return }
+        lastDiscovery = Date()
+        let port = httpPort
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let found = Tailnet.discover(port: port)
+            DispatchQueue.main.async { self?.showDevices(found) }
+        }
+    }
+
+    private func showDevices(_ found: [TailnetDevice]) {
+        let changed = found != devices
+        devices = found
+        devicePopup.removeAllItems()
+        devicePopup.addItem(withTitle: "This Mac")
+        devicePopup.addItem(withTitle: "All Macs")
+        devicePopup.lastItem?.representedObject = Self.allMacs
+        devicePopup.lastItem?.isEnabled = !found.isEmpty
+        devicePopup.menu?.addItem(.separator())
+        for device in found {
+            devicePopup.addItem(withTitle: device.name)
+            devicePopup.lastItem?.representedObject = device.name
+        }
+        if found.isEmpty {
+            devicePopup.addItem(withTitle: "No other Mac found")
+            devicePopup.lastItem?.isEnabled = false
+        }
+        // A changed Mac list rebuilds the targets ("All Macs" picks up newcomers, a lost Mac drops out).
+        if changed && (target != nil || !remotes.isEmpty) { selectTarget(target, remember: false) }
+        else { selectPopupItem() }
+    }
+
+    private func selectPopupItem() {
+        let index = devicePopup.indexOfItem(withRepresentedObject: target)
+        devicePopup.selectItem(at: target == nil || index < 0 ? 0 : index)
+    }
+
+    @objc private func deviceChanged() {
+        selectTarget(devicePopup.selectedItem?.representedObject as? String, remember: true)
+    }
+
+    /// `key`: nil this Mac, `allMacs`, or a Mac's name (ignored while that Mac is not found).
+    private func selectTarget(_ key: String?, remember: Bool) {
+        closeQuickLook()
+        let chosen = key == Self.allMacs ? devices : devices.filter { $0.name == key }
+        remotes = Dictionary(chosen.map { ($0.name, RemoteQuoll(device: $0, port: httpPort, token: tailnet.token)) },
+                             uniquingKeysWith: { first, _ in first })
+        searchLocal = remotes.isEmpty || key == Self.allMacs
+        if remember {
+            target = remotes.isEmpty ? nil : key
+            UserDefaults.standard.set(target, forKey: "QuollSearchTarget")
+        }
+        selectPopupItem()
+        if remotes.isEmpty { devicePopup.selectItem(at: 0) }
+        folderSizes = [:]
+        indexed = 0
+        refreshIndexCount()
+        runSearch()
+    }
+
+    /// Downloads the selected files of other Macs into ~/Downloads, then hands
+    /// them, with the selected files of this Mac, to `done`. Remote folders are skipped.
+    private func pull(_ done: @escaping ([URL]) -> Void) {
+        let selected = selectedEntries
+        var local = selected.filter { $0.device == nil }.map(\.url)
+        let files = selected.filter { $0.device != nil && !$0.isDirectory }
+        guard !files.isEmpty else {
+            statusLabel.stringValue = "Folders on other Macs are not downloaded; pick files."
+            return
+        }
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")
+        statusLabel.stringValue = "Downloading \(files.count == 1 ? files[0].name : "\(files.count) files")…"
+        rememberQuery()
+        let group = DispatchGroup()
+        var failure: Error?
+        for file in files {
+            guard let device = file.device, let remote = remotes[device] else { continue }
+            group.enter()
+            remote.download(file.path, to: downloads) { result in
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success(let url): local.append(url)
+                    case .failure(let error): failure = error
+                    }
+                    group.leave()
+                }
+            }
+        }
+        group.notify(queue: .main) { [weak self] in
+            guard let self else { return }
+            self.updateStatus()
+            if let failure { self.showError(failure) }
+            guard !local.isEmpty else { return }
+            done(local)
+            if failure == nil { self.onHide?() }
         }
     }
 

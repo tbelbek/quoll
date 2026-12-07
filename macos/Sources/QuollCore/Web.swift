@@ -7,6 +7,8 @@ public struct WebRequest: Sendable {
     public var query: [String: String]
     public var headers: [String: String]
     public var body: Data
+    /// Remote address of the connection ("" when unknown).
+    public var peer: String = ""
 
     public init(
         method: String,
@@ -27,6 +29,9 @@ public struct WebReply: Sendable {
     public var status: Int
     public var headers: [String: String]
     public var body: Data
+    /// Streamed after the head instead of `body` (an open, readable file).
+    public var file: FileHandle?
+    public var fileSize: UInt64 = 0
 
     public init(status: Int = 200, headers: [String: String] = [:], body: Data = Data()) {
         self.status = status
@@ -51,7 +56,7 @@ public struct WebReply: Sendable {
 
     public func serialize() -> Data {
         var headers = self.headers
-        headers["Content-Length"] = String(body.count)
+        headers["Content-Length"] = String(file == nil ? UInt64(body.count) : fileSize)
         headers["Connection"] = "close"
 
         let reason: String
@@ -59,6 +64,7 @@ public struct WebReply: Sendable {
         case 200: reason = "OK"
         case 400: reason = "Bad Request"
         case 401: reason = "Unauthorized"
+        case 403: reason = "Forbidden"
         case 404: reason = "Not Found"
         case 500: reason = "Internal Server Error"
         default: reason = "Status"
@@ -70,7 +76,7 @@ public struct WebReply: Sendable {
         }
         head += "\r\n"
         var data = Data(head.utf8)
-        data.append(body)
+        if file == nil { data.append(body) }
         return data
     }
 }
@@ -80,6 +86,8 @@ public final class WebServer {
     private let username: String
     private let password: String
     private let handler: (WebRequest) -> WebReply
+    /// Decides by remote address before anything is read; nil accepts everyone.
+    private let allowPeer: ((String) -> Bool)?
     private let queue = DispatchQueue(label: "quoll.http")
     private var listener: NWListener?
 
@@ -87,11 +95,13 @@ public final class WebServer {
         port: Int,
         username: String = "",
         password: String = "",
+        allowPeer: ((String) -> Bool)? = nil,
         handler: @escaping (WebRequest) -> WebReply
     ) {
         self.port = UInt16(clamping: port)
         self.username = username
         self.password = password
+        self.allowPeer = allowPeer
         self.handler = handler
     }
 
@@ -117,7 +127,22 @@ public final class WebServer {
         listener = nil
     }
 
+    static func address(of endpoint: NWEndpoint) -> String {
+        guard case let .hostPort(host, _) = endpoint else { return "" }
+        switch host {
+        case .ipv4(let a): return "\(a)"
+        case .ipv6(let a): return "\(a)"
+        case .name(let n, _): return n
+        @unknown default: return ""
+        }
+    }
+
     private func accept(_ connection: NWConnection) {
+        let peer = Self.address(of: connection.endpoint)
+        if let allowPeer, !allowPeer(peer) {
+            connection.cancel()
+            return
+        }
         connection.start(queue: queue)
         connection.receive(minimumIncompleteLength: 1, maximumLength: 128 * 1024) { [weak self] data, _, _, _ in
             guard let self else {
@@ -125,7 +150,7 @@ public final class WebServer {
                 return
             }
             guard let data, let text = String(data: data, encoding: .utf8),
-                  let request = Self.parse(text) else {
+                  var request = Self.parse(text) else {
                 let response = WebReply.text("bad request", status: 400)
                 connection.send(content: response.serialize(), completion: .contentProcessed { _ in
                     connection.cancel()
@@ -133,7 +158,10 @@ public final class WebServer {
                 return
             }
 
-            if !self.username.isEmpty {
+            request.peer = peer
+            // A Bearer token is checked by the handler (tailnet sharing).
+            let bearer = (request.headers["authorization"] ?? "").hasPrefix("Bearer ")
+            if !self.username.isEmpty && !bearer {
                 let expected = Data("\(self.username):\(self.password)".utf8).base64EncodedString()
                 let actual = request.headers["authorization"] ?? ""
                 if actual != "Basic \(expected)" {
@@ -146,11 +174,33 @@ public final class WebServer {
                 }
             }
 
-            let response = self.handler(request)
-            connection.send(content: response.serialize(), completion: .contentProcessed { _ in
-                connection.cancel()
-            })
+            self.send(self.handler(request), on: connection)
         }
+    }
+
+    private func send(_ response: WebReply, on connection: NWConnection) {
+        connection.send(content: response.serialize(), completion: .contentProcessed { [weak self] error in
+            guard let file = response.file else { connection.cancel(); return }
+            guard error == nil, let self else { try? file.close(); connection.cancel(); return }
+            self.pump(file, left: response.fileSize, on: connection)
+        })
+    }
+
+    /// Sends a file in 256 KiB pieces, one in flight: memory stays flat and the
+    /// queue is free between pieces.
+    private func pump(_ file: FileHandle, left: UInt64, on connection: NWConnection) {
+        // Capped at the announced length in case the file grows meanwhile.
+        let chunk = left == 0 ? nil : (try? file.read(upToCount: Int(min(left, 256 * 1024)))) ?? nil
+        guard let chunk, !chunk.isEmpty else {
+            try? file.close()
+            connection.send(content: nil, contentContext: .finalMessage, isComplete: true,
+                            completion: .contentProcessed { _ in connection.cancel() })
+            return
+        }
+        connection.send(content: chunk, completion: .contentProcessed { [weak self] error in
+            guard error == nil, let self else { try? file.close(); connection.cancel(); return }
+            self.pump(file, left: left - UInt64(chunk.count), on: connection)
+        })
     }
 
     private static func parse(_ text: String) -> WebRequest? {

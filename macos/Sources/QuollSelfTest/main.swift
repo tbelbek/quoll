@@ -401,6 +401,125 @@ do {
     expect(false, "control round trip: \(error)")
 }
 
+// Tailnet: peer addresses, token, query encoding, status parsing
+do {
+    expect(Tailnet.classify("100.92.23.6") == (false, true), "tailnet: 100.64/10 address")
+    expect(Tailnet.classify("::ffff:100.92.23.6") == (false, true), "tailnet: IPv4-mapped address unwrapped")
+    expect(Tailnet.classify("fd7a:115c:a1e0::be38:4a5b") == (false, true), "tailnet: IPv6 range")
+    expect(Tailnet.classify("100.128.0.1") == (false, false) && Tailnet.classify("192.168.1.5") == (false, false),
+           "tailnet: other addresses refused")
+    expect(Tailnet.classify("127.0.0.1").loopback && Tailnet.classify("::1").loopback
+           && Tailnet.classify("::ffff:127.0.0.1").loopback, "tailnet: loopback")
+    expect(Tailnet.tokenMatches("abc", "abc") && !Tailnet.tokenMatches("abd", "abc")
+           && !Tailnet.tokenMatches("", ""), "tailnet: token comparison")
+    expect(Tailnet.encode("a+b & c=d#") == "a%2Bb%20%26%20c%3Dd%23", "tailnet: + & = # escaped")
+    expect(!TailnetSettings(share: true, token: "short").canShare && TailnetSettings(share: true, token: TailnetSettings.newToken()).canShare,
+           "tailnet: sharing needs a token")
+    let status = #"{"Peer":{"a":{"HostName":"pro","OS":"macOS","Online":true,"TailscaleIPs":["100.1.2.3","fd7a::1"]},"b":{"HostName":"tab","OS":"android","Online":true,"TailscaleIPs":["100.1.2.4"]},"c":{"HostName":"old","OS":"macOS","Online":false,"TailscaleIPs":["100.1.2.5"]}}}"#
+    expect(Tailnet.parsePeers(Data(status.utf8)) == [TailnetDevice(name: "pro", host: "100.1.2.3")],
+           "tailnet: online macOS peers only")
+    let home = NSHomeDirectory()
+    expect(QuollService.isPrivate(home + "/.ssh/id_ed25519") && QuollService.isPrivate(home + "/Library/Keychains/x")
+           && QuollService.isPrivate(home + "/a/../.ssh/k") && QuollService.isPrivate(home + "//Library/Messages/chat.db")
+           && !QuollService.isPrivate(home + "/Documents/a.pdf") && !QuollService.isPrivate(home + "/LibraryNotes/a"),
+           "tailnet: private paths")
+}
+
+// Tailnet sharing end to end over loopback: token, search, download, refusals
+do {
+    let root = try makeTree(["share/plus+name.txt": 0, "share/.hidden/key.txt": 0])
+    defer { try? FileManager.default.removeItem(atPath: root) }
+    try Data("hello quoll".utf8).write(to: URL(fileURLWithPath: root + "/share/plus+name.txt"))
+    try FileManager.default.createSymbolicLink(atPath: root + "/share/link.txt", withDestinationPath: root + "/share/.hidden/key.txt")
+    let data = NSHomeDirectory() + "/.qtn\(getpid())"   // socket path must stay short
+    defer { try? FileManager.default.removeItem(atPath: data) }
+    var settings = Preferences(roots: [root], dataDirectory: data, controlPath: data + "/q.sock")
+    settings.http.port = 18_000 + Int(getpid() % 1_000)
+    settings.tailnet = TailnetSettings(share: true, token: TailnetSettings.newToken())
+    let service = QuollService(settings: settings)
+    try service.start()
+    defer { service.stop() }
+    service.drain()
+    usleep(200_000)
+    let device = TailnetDevice(name: "loopback", host: "127.0.0.1")
+    let remote = RemoteQuoll(device: device, port: settings.http.port, token: settings.tailnet.token, timeout: 3)
+    expect(remote.status() != nil, "tailnet http: status with token")
+    expect(RemoteQuoll(device: device, port: settings.http.port, token: "wrong-token-0000", timeout: 3).status() == nil,
+           "tailnet http: wrong token refused")
+    let found = remote.search(QueryOptions(query: "plus+name", limit: 10))
+    expect(found?.results.first?.name == "plus+name.txt", "tailnet http: search keeps + in the query")
+
+    let indexed = found?.results.first?.path ?? ""
+    let base = (indexed as NSString).deletingLastPathComponent
+    func download(_ path: String) -> Result<URL, Error> {
+        var result: Result<URL, Error> = .failure(URLError(.unknown))
+        let done = DispatchSemaphore(value: 0)
+        let folder = URL(fileURLWithPath: base)   // the original is there, so a free name is picked
+        remote.download(path, to: folder) { result = $0; done.signal() }
+        done.wait()
+        return result
+    }
+    if case .success(let url) = download(indexed) {
+        expect((try? String(contentsOf: url)) == "hello quoll" && url.lastPathComponent == "plus+name 2.txt",
+               "tailnet http: download streams the file under a free name")
+    } else {
+        expect(false, "tailnet http: download streams the file under a free name")
+    }
+    if case .success = download(base + "/.hidden/key.txt") { expect(false, "tailnet http: dot-folder refused") }
+    else { expect(true, "tailnet http: dot-folder refused") }
+    if case .success = download(base + "/link.txt") { expect(false, "tailnet http: symlink refused") }
+    else { expect(true, "tailnet http: symlink refused") }
+    if case .success = download(base) { expect(false, "tailnet http: folder refused") }
+    else { expect(true, "tailnet http: folder refused") }
+
+    let plain = URL(string: "http://127.0.0.1:\(settings.http.port)/file?path=\(Tailnet.encode(indexed))")!
+    var code = 0
+    let done = DispatchSemaphore(value: 0)
+    URLSession.shared.dataTask(with: plain) { _, response, _ in
+        code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        done.signal()
+    }.resume()
+    done.wait()
+    expect(code == 401, "tailnet http: /file without token refused")
+    var searchCode = 0, challenge = ""
+    let searchDone = DispatchSemaphore(value: 0)
+    URLSession.shared.dataTask(with: URL(string: "http://127.0.0.1:\(settings.http.port)/search?json=1&q=plus")!) { _, response, _ in
+        let http = response as? HTTPURLResponse
+        searchCode = http?.statusCode ?? 0
+        challenge = http?.value(forHTTPHeaderField: "WWW-Authenticate") ?? ""
+        searchDone.signal()
+    }.resume()
+    searchDone.wait()
+    expect(searchCode == 401 && challenge == Tailnet.challenge,
+           "tailnet http: sharing-only server refuses loopback without token, announces itself")
+
+    // All Macs: local rows and remote rows merged in sort order; a silent Mac only warns.
+    let mine = entry("/tmp/plus+aaa-local.txt")
+    let localPart: (QueryOptions) -> QueryResult? = { _ in
+        QueryResult(query: "", count: 1, total: 1, tookMS: 0, truncated: false, results: [mine])
+    }
+    let silent = RemoteQuoll(device: TailnetDevice(name: "gone", host: "127.0.0.1"), port: 9, token: "x", timeout: 1)
+    let all = Tailnet.search(QueryOptions(query: "plus", limit: 10, sort: .name, ascending: true),
+                             local: localPart, remotes: [remote, silent])
+    expect(all?.results.map(\.name) == ["plus+aaa-local.txt", "plus+name.txt"]
+           && all?.results.map(\.device) == [nil, "loopback"] && all?.total == 2,
+           "tailnet: all Macs merged in order, remote rows tagged")
+    expect(all?.warnings.contains { $0.hasPrefix("gone did not answer") } == true, "tailnet: silent Mac reported, not replaced")
+    let page2 = Tailnet.search(QueryOptions(query: "plus", limit: 1, offset: 1, sort: .name, ascending: true),
+                               local: localPart, remotes: [remote])
+    expect(page2?.results.map(\.name) == ["plus+name.txt"], "tailnet: merged paging")
+
+    var off = settings
+    off.tailnet.share = false
+    service.update(settings: off)
+    expect(remote.status() == nil, "tailnet http: turning sharing off stops the server")
+    service.update(settings: settings)
+    usleep(300_000)
+    expect(remote.status() != nil, "tailnet http: turning it on again restarts it on the same port")
+} catch {
+    expect(false, "tailnet http: \(error)")
+}
+
 if failures == 0 {
     print("\nall checks passed")
     exit(0)

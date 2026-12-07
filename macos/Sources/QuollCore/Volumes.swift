@@ -127,6 +127,11 @@ public enum MultiSearch {
             cancelled.warnings = ["cancelled"]
             return cancelled
         }
+        return merge(parts, options)
+    }
+
+    /// Top `offset + limit` rows of each part (all sorted by `options`) merged into one page.
+    public static func merge(_ parts: [QueryResult], _ options: QueryOptions) -> QueryResult {
         let merged = parts.flatMap(\.results).sorted { before($0, $1, options) }
         let start = min(options.offset, merged.count)
         let end = options.limit <= 0 ? merged.count : min(merged.count, start + options.limit)
@@ -166,6 +171,6 @@ public enum MultiSearch {
         if let decided { return decided }
         let fa = Fold.fold(a.name), fb = Fold.fold(b.name)
         if fa != fb { return asc || options.sort != .name ? fa.lexicographicallyPrecedes(fb) : fb.lexicographicallyPrecedes(fa) }
-        return a.path < b.path
+        return a.path != b.path ? a.path < b.path : (a.device ?? "") < (b.device ?? "")
     }
 }

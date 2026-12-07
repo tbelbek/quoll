@@ -256,3 +256,17 @@ built; the extension compare is two slices of the folded name. Both now run in t
 heap like `name`. Home index, limit 100, p50: empty query 28 ms (folder) / 13 ms
 (kind) against 5 ms for name; heavier queries land within the name/modified range.
 `path` keeps its full-string order for `export`.
+
+## D22 — Tailnet sharing reuses the HTTP server, nothing runs unless enabled
+
+Searching another Mac goes through the existing HTTP endpoint instead of a new
+protocol or daemon: one extra endpoint (`/file`) and a peer filter in `accept`.
+With both options off nothing new is started. Discovery is a `tailscale status`
+call plus parallel `/status` probes (1.5 s timeout), only while the window is
+shown and at most once a minute; the device list is all that is kept. Downloads
+stream in 256 KiB pieces on the server and through `URLSession` download tasks on
+the client, so a large file never sits in memory on either side. One device at a
+time was the first cut; "All Macs" was added on request and reuses the
+external-drive merge: each Mac returns its top `offset + limit` rows and the
+window merges them. Deep pages cost more (row 9,800 asks every Mac for 10,000
+rows), but the window caps rows at 10,000 and nobody scrolls that far.

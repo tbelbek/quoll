@@ -14,6 +14,9 @@ final class SettingsWindow: NSWindow {
     private let atLogin = NSButton(checkboxWithTitle: "Open Quoll at login", target: nil, action: nil)
     private let externalDrives = NSButton(checkboxWithTitle: "Index external drives while they are connected", target: nil, action: nil)
     private let loginNote = NSTextField(labelWithString: "")
+    private let shareTailnet = NSButton(checkboxWithTitle: "Let my other Macs on Tailscale search and download from this Mac", target: nil, action: nil)
+    private let searchTailnet = NSButton(checkboxWithTitle: "Search my other Macs on Tailscale", target: nil, action: nil)
+    private let tokenField = NSTextField()
     private let scopes = SettingsWindow.textArea()
     private let record = NSButton(title: "Record…", target: nil, action: nil)
     private var recorder: Any?
@@ -25,7 +28,7 @@ final class SettingsWindow: NSWindow {
     init(settings: Preferences, onSave: @escaping (Preferences) -> Void) {
         self.onSave = onSave
         base = settings
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 560, height: 680),
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 560, height: 780),
                    styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: true)
         title = "Quoll Settings"
         isReleasedWhenClosed = false
@@ -72,6 +75,8 @@ final class SettingsWindow: NSWindow {
             hint("Overrides any exclude, e.g. ~/Library/Caches/com.example or node_modules."),
             label("Scopes (name = query, one per line)"), scopes.scroll,
             hint("Use as scope:name in a query or from the filter menu. Built in: scope:user (your own files)."),
+            label("Tailscale"), shareTailnet, searchTailnet, tokenField,
+            hint("Token: the same on every Mac (made on first save; copy it to the others). Shared Macs answer only Tailscale addresses that present it, and never serve dot-folders or ~/Library. Port: \(base.http.port)."),
             buttons
         ])
         stack.orientation = .vertical
@@ -79,7 +84,9 @@ final class SettingsWindow: NSWindow {
         stack.spacing = 6
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        for view in [hotkeyRow, roots.scroll, excludes.scroll, includes.scroll, scopes.scroll, buttons] {
+        tokenField.placeholderString = "token"
+        tokenField.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        for view in [hotkeyRow, tokenField, roots.scroll, excludes.scroll, includes.scroll, scopes.scroll, buttons] {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32).isActive = true
         }
         roots.scroll.heightAnchor.constraint(equalToConstant: 56).isActive = true
@@ -108,6 +115,9 @@ final class SettingsWindow: NSWindow {
         scopes.text.string = settings.scopes.sorted { $0.key < $1.key }.map { "\($0.key) = \($0.value)" }.joined(separator: "\n")
         defaults.state = settings.useDefaultExcludes ? .on : .off
         externalDrives.state = settings.indexExternalVolumes ? .on : .off
+        shareTailnet.state = settings.tailnet.share ? .on : .off
+        searchTailnet.state = settings.tailnet.search ? .on : .off
+        tokenField.stringValue = settings.tailnet.token
         refreshLoginState()
     }
 
@@ -162,6 +172,13 @@ final class SettingsWindow: NSWindow {
             if !name.isEmpty, !query.isEmpty, !name.contains(" ") { result[name] = query }
         }
         if updated.roots.isEmpty { updated.roots = base.roots }
+        updated.tailnet.share = shareTailnet.state == .on
+        updated.tailnet.search = searchTailnet.state == .on
+        updated.tailnet.token = tokenField.stringValue.trimmingCharacters(in: .whitespaces)
+        if (updated.tailnet.share || updated.tailnet.search) && updated.tailnet.token.count < 16 {
+            updated.tailnet.token = TailnetSettings.newToken()
+            tokenField.stringValue = updated.tailnet.token
+        }
         applyLogin()
         updated.openAtLogin = atLogin.state == .on
         onSave(updated)

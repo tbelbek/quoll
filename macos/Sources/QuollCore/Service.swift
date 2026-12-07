@@ -126,9 +126,7 @@ public final class QuollService {
         appliedEventId = since
         startWatcher(since: since)
 
-        if serveControl && settings.http.enabled {
-            startHTTP()
-        }
+        restartHTTP()
 
         lock.lock()
         running = true
@@ -401,6 +399,7 @@ public final class QuollService {
             settings = new
             try? settings.save()
             applyScopes()
+            if old.http != new.http || old.tailnet != new.tailnet { restartHTTP() }
             guard fingerprint != before else { return }
             if roots == oldRoots, updateRulesIncrementally(from: old) {
                 store.write { store.setRulesFingerprint(fingerprint) }
@@ -782,28 +781,87 @@ public final class QuollService {
 
     // MARK: - HTTP
 
-    private func startHTTP() {
+    /// HTTP runs when enabled, or for tailnet sharing; in the latter case only
+    /// loopback and tailnet addresses may connect at all.
+    private func restartHTTP() {
+        http?.stop()
+        http = nil
+        guard serveControl, settings.http.enabled || settings.tailnet.canShare else { return }
+        let open = settings.http.enabled, tailnet = settings.tailnet   // captured: no settings reads on the HTTP queue
         let server = WebServer(
             port: settings.http.port,
             username: settings.http.username,
-            password: settings.http.password
+            password: settings.http.password,
+            allowPeer: open ? nil : { peer in
+                let kind = Tailnet.classify(peer)
+                return kind.loopback || kind.tailnet
+            }
         ) { [weak self] request in
             guard let self else {
                 return WebReply.text("service stopped", status: 500)
             }
-            return self.handleHTTP(request)
+            return self.handleHTTP(request, tailnet: tailnet, open: open)
         }
         do {
             try server.start()
             http = server
-            log("HTTP listening on port \(settings.http.port)")
+            log("HTTP listening on port \(settings.http.port)\(open ? "" : " (tailnet only)")")
         } catch {
             log("unable to start HTTP server: \(error.localizedDescription)")
         }
     }
 
-    private func handleHTTP(_ request: WebRequest) -> WebReply {
+    /// nil when allowed. Tailnet peers present the shared token as a Bearer
+    /// header; `/file` always needs it.
+    /// A server running only for sharing answers nobody without the token, not
+    /// even loopback (a web page could reach it through DNS rebinding).
+    private func authorize(_ request: WebRequest, tailnet: TailnetSettings, open: Bool) -> WebReply? {
+        let auth = request.headers["authorization"] ?? ""
+        let peer = Tailnet.classify(request.peer)
+        let refusal = WebReply.text("unauthorized", status: 401)
+        if auth.hasPrefix("Bearer ") {
+            guard tailnet.canShare, peer.loopback || peer.tailnet,
+                  Tailnet.tokenMatches(String(auth.dropFirst(7)), tailnet.token) else { return refusal }
+            return nil
+        }
+        if request.path == "/file" || !open {
+            var challenge = refusal
+            challenge.headers["WWW-Authenticate"] = Tailnet.challenge   // lets discovery recognise Quoll without sending the token
+            return challenge
+        }
+        return nil
+    }
+
+    /// Never under a dot-folder (keys, tokens, configs) or ~/Library, whatever the index holds.
+    public static func isPrivate(_ path: String) -> Bool {
+        let parts = path.split(separator: "/")   // by component, so `//` cannot dodge the check
+        let library = NSHomeDirectory().split(separator: "/") + ["Library" as Substring]
+        return parts.contains { $0.hasPrefix(".") } || parts.starts(with: library)
+    }
+
+    /// An indexed regular file (not a symlink, not a folder), streamed.
+    private func serveFile(_ path: String) -> WebReply {
+        guard path.hasPrefix("/"), !Self.isPrivate(path) else { return .text("forbidden", status: 403) }
+        let notFound = WebReply.text("not found", status: 404)
+        guard store.read({ store.resolve(path, exact: true) }) != nil else { return notFound }
+        let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
+        guard fd >= 0 else { return notFound }
+        var st = stat()
+        var real = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+              fcntl(fd, F_GETPATH, &real) != -1, !Self.isPrivate(String(cString: real)) else { close(fd); return notFound }
+        var reply = WebReply(headers: ["Content-Type": "application/octet-stream"])
+        reply.file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        reply.fileSize = UInt64(st.st_size)
+        return reply
+    }
+
+    private func handleHTTP(_ request: WebRequest, tailnet: TailnetSettings, open: Bool) -> WebReply {
+        if let refusal = authorize(request, tailnet: tailnet, open: open) { return refusal }
         switch request.path {
+        case "/file":
+            return serveFile(request.query["path"] ?? "")
+
         case "/search":
             let query = (request.query["q"] ?? "").replacingOccurrences(of: "+", with: " ")
             let limit = Int(request.query["limit"] ?? "") ?? settings.defaultLimit
